@@ -110,6 +110,22 @@ class StatsStore:
                 )
             conn.commit()
 
+    def record_champions(self, group_id: int, champions: list[Player]) -> None:
+        """用于自定义终局（！结算 / ！结束德扑）时为筹码最高者记冠军。"""
+        with sqlite3.connect(self.db_path) as conn:
+            for p in champions:
+                conn.execute(
+                    """
+                    INSERT INTO player_stats (group_id, user_id, name, championships)
+                    VALUES (?, ?, ?, 1)
+                    ON CONFLICT(group_id, user_id) DO UPDATE SET
+                        name = excluded.name,
+                        championships = championships + 1
+                    """,
+                    (group_id, p.user_id, p.name),
+                )
+            conn.commit()
+
     def get_leaderboard(self, group_id: int, limit: int = 10) -> list[PlayerStats]:
         with sqlite3.connect(self.db_path) as conn:
             rows = conn.execute(

@@ -55,13 +55,13 @@ def test_heads_up_and_min_raise():
     sb_uid = t.players[t.sb_idx].user_id
     bb_uid = t.players[t.bb_idx].user_id
 
-    # 小于最小加注（100 + 100 = 200）必须被拒
-    bad = t.apply_action(sb_uid, "raise", 150)
+    # 小于最小加注（200 + 200 = 400）必须被拒
+    bad = t.apply_action(sb_uid, "raise", 300)
     assert not bad.ok
 
-    # 合法加注到 300
-    r1 = t.apply_action(sb_uid, "raise", 300)
-    assert r1.ok and t.current_bet == 300 and t.min_raise_size == 200
+    # 合法加注到 600
+    r1 = t.apply_action(sb_uid, "raise", 600)
+    assert r1.ok and t.current_bet == 600 and t.min_raise_size == 400
     assert t.current_player.user_id == bb_uid
 
     # BB 跟注 -> 进入 Flop，翻后 BB 先行动

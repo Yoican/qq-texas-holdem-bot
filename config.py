@@ -47,7 +47,7 @@ def load_settings() -> Settings:
         allowed_groups=_parse_groups(os.getenv("ALLOWED_GROUPS", "")),
         auto_accept_friend=_parse_bool(os.getenv("AUTO_ACCEPT_FRIEND", "true"), True),
         starting_chips=max(500, int(os.getenv("STARTING_CHIPS", "10000"))),
-        hands_per_blind_level=max(1, int(os.getenv("HANDS_PER_BLIND_LEVEL", "6"))),
+        hands_per_blind_level=max(1, int(os.getenv("HANDS_PER_BLIND_LEVEL", "3"))),
         action_timeout_seconds=max(15, int(os.getenv("ACTION_TIMEOUT_SECONDS", "60"))),
         action_warn_seconds=max(5, int(os.getenv("ACTION_WARN_SECONDS", "15"))),
         runout_delay_seconds=max(0.5, float(os.getenv("RUNOUT_DELAY_SECONDS", "2.5"))),

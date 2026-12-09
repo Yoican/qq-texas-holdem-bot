@@ -1,9 +1,12 @@
 from dataclasses import dataclass, field
 from enum import Enum
-import random
+import secrets
 from typing import Optional
 
 from evaluator import Card, estimate_equities, evaluate_best_hand, format_hand_name, make_full_deck
+
+# 使用操作系统密码学安全随机源（Linux /dev/urandom），达到正规线上扑克 CSPRNG 洗牌标准
+_CSPRNG = secrets.SystemRandom()
 
 
 class GamePhase(str, Enum):
@@ -16,20 +19,17 @@ class GamePhase(str, Enum):
     FINISHED = "finished"    # 锦标赛已决出冠军
 
 
-# 参考 WSOP 锦标赛盲注阶梯：(level, small_blind, big_blind, ante)
+# 适合 QQ 群节奏的 WSOP Turbo 盲注阶梯：(level, small_blind, big_blind, ante)
 WSOP_BLIND_SCHEDULE: list[tuple[int, int, int, int]] = [
-    (1, 50, 100, 0),
-    (2, 100, 200, 0),
-    (3, 150, 300, 0),
-    (4, 200, 400, 0),
-    (5, 300, 600, 50),
-    (6, 500, 1000, 100),
-    (7, 800, 1600, 200),
-    (8, 1000, 2000, 200),
-    (9, 1500, 3000, 300),
-    (10, 2000, 4000, 500),
-    (11, 3000, 6000, 500),
-    (12, 5000, 10000, 1000),
+    (1, 100, 200, 0),
+    (2, 200, 400, 0),
+    (3, 300, 600, 100),
+    (4, 500, 1000, 150),
+    (5, 800, 1600, 200),
+    (6, 1200, 2400, 300),
+    (7, 2000, 4000, 500),
+    (8, 3000, 6000, 1000),
+    (9, 5000, 10000, 1500),
 ]
 
 
@@ -101,7 +101,7 @@ class PokerTable:
         group_id: int,
         host_id: int,
         starting_chips: int = 10000,
-        hands_per_level: int = 6,
+        hands_per_level: int = 3,
     ) -> None:
         self.group_id = group_id
         self.host_id = host_id
@@ -127,6 +127,7 @@ class PokerTable:
         self.runout_active: bool = False         # 是否处于 All-in 跑马阶段
         self.equities: dict[int, float] = {}     # 跑马时每位未弃牌玩家的实时胜率
         self.last_settlement: Optional[HandSettlement] = None
+        self.eliminated_user_ids: set[int] = set()  # 本场已淘汰（或已离座的已参赛者），禁止本场复活/刷筹码
 
     # ==================== 报名与基础查询 ====================
 
@@ -166,27 +167,42 @@ class PokerTable:
         return WSOP_BLIND_SCHEDULE[idx]
 
     def add_player(self, user_id: int, name: str) -> tuple[bool, str]:
-        if self.phase != GamePhase.LOBBY:
-            return False, "牌局已经开始，无法中途入座，请等待本场结束。"
-        if self.get_player(user_id) is not None:
-            return False, f"{name} 你已经在座位上了（当前共 {len(self.players)} 人）。"
+        if self.phase not in (GamePhase.LOBBY, GamePhase.SHOWDOWN):
+            return False, "本手牌正在进行中，请等本手结算后发 `！加入` 即可中途上桌参与下一手！"
+
+        if user_id in self.eliminated_user_ids:
+            return False, f"💀 {name} 你在本场牌局已淘汰/离座，按照 WSOP 规则本场不能复活或重复入座，请等待本场结束重开新桌！"
+
+        existing = self.get_player(user_id)
+        if existing is not None:
+            if existing.eliminated:
+                return False, f"💀 {name} 你在本场已被淘汰，必须等待重开新局才能再次参加！"
+            return False, f"{name} 你已经在座位上了（当前共 {len(self.active_indices())} 人在座）。"
+
         if len(self.players) >= self.MAX_PLAYERS:
             return False, f"牌桌已满（最多 {self.MAX_PLAYERS} 人）。"
+
         p = Player(user_id=user_id, name=name, chips=self.starting_chips, seat=len(self.players))
         self.players.append(p)
-        return True, f"✅ {name} 入座成功！（座位 #{len(self.players)}，初始筹码 {self.starting_chips:,}）"
+        mid_note = "（中途入座，下一手参与发牌）" if self.phase == GamePhase.SHOWDOWN else ""
+        return True, f"✅ {name} 入座成功！{mid_note}（座位 #{len(self.players)}，筹码 {self.starting_chips:,}）"
 
     def remove_player(self, user_id: int) -> tuple[bool, str]:
-        if self.phase != GamePhase.LOBBY:
-            return False, "牌局已开始，无法直接离座（轮到你时可输入 fold 弃牌，或等待结束）。"
+        if self.phase not in (GamePhase.LOBBY, GamePhase.SHOWDOWN):
+            return False, "本手牌正在进行中，请先 `fold` 弃牌，等本手结算后再发 `！退出` 离座。"
         for i, p in enumerate(self.players):
             if p.user_id == user_id:
                 name = p.name
+                # 若牌局已经打过（非开局前报名阶段），离座即视为退出本场，防止退了再进刷回 10000 筹码
+                if self.hand_number > 0:
+                    self.eliminated_user_ids.add(user_id)
                 self.players.pop(i)
                 for idx, rem in enumerate(self.players):
                     rem.seat = idx
-                return True, f"👋 {name} 已离开牌桌（剩余 {len(self.players)} 人）。"
-        return False, "你不在当前牌桌的报名列表中。"
+                if self.dealer_idx >= len(self.players):
+                    self.dealer_idx = len(self.players) - 1
+                return True, f"👋 {name} 已离开牌桌（剩余 {len(self.active_indices())} 人在座）。"
+        return False, "你不在当前牌桌的座位列表中。"
 
     # ==================== 开局与发牌 ====================
 
@@ -233,9 +249,11 @@ class PokerTable:
         self.equities = {}
         self.last_settlement = None
 
-        # 洗牌
+        # 使用操作系统密码学安全随机源（CSPRNG）执行 Fisher-Yates 洗牌 + 随机切牌
         self.deck = make_full_deck()
-        random.shuffle(self.deck)
+        _CSPRNG.shuffle(self.deck)
+        cut = _CSPRNG.randrange(1, len(self.deck))
+        self.deck = self.deck[cut:] + self.deck[:cut]
 
         for p in self.players:
             p.reset_for_hand()
@@ -244,7 +262,7 @@ class PokerTable:
 
         # 确定 BTN / SB / BB（严格遵循 WSOP 2人单挑与多人桌规则）
         if self.dealer_idx == -1:
-            self.dealer_idx = random.choice(active)
+            self.dealer_idx = _CSPRNG.choice(active)
         else:
             self.dealer_idx = self._next_active_from(self.dealer_idx)
 
@@ -323,16 +341,16 @@ class PokerTable:
 
         opts: list[str] = []
         if to_call == 0:
-            opts.append("check")
+            opts.append("c(过牌)")
             if can_reopen and player.chips > 0:
-                opts.append(f"bet/raise {min(min_raise_to, player.bet + player.chips)}+")
+                opts.append(f"r {min(min_raise_to, player.bet + player.chips)}+")
         else:
             call_amt = min(to_call, player.chips)
-            opts.append(f"call ({call_amt:,})")
+            opts.append(f"c/call ({call_amt:,})")
             if can_reopen and player.chips > to_call:
-                opts.append(f"raise {min(min_raise_to, player.bet + player.chips)}+")
-        opts.append("allin")
-        opts.append("fold")
+                opts.append(f"r {min(min_raise_to, player.bet + player.chips)}+")
+        opts.append("ai")
+        opts.append("f")
         return " / ".join(opts)
 
     def apply_action(self, user_id: int, action: str, amount: Optional[int] = None) -> ActionResult:
@@ -625,6 +643,7 @@ class PokerTable:
                 p.eliminated = True
                 p.last_action = "OUT"
                 eliminated_ids.append(p.user_id)
+                self.eliminated_user_ids.add(p.user_id)
 
         remaining = self.active_indices()
         champion_id: Optional[int] = None

@@ -46,17 +46,23 @@ def parse_command(text: str) -> tuple[Optional[str], str]:
 
 def parse_poker_action(text: str, table: PokerTable) -> Optional[tuple[str, Optional[int]]]:
     """
-    解析英文德扑行动指令（大小写不敏感）：
-    - check / c
-    - call
-    - fold / f
-    - allin / all-in / all in / ai
-    - raise <数字|pot> / bet <数字|pot> / r <数字|pot> / b <数字|pot>
+    解析英文德扑行动指令（大小写不敏感，支持超短单字母简写）：
+    - c            -> 智能过牌/跟注（无需跟注时 check，面临下注时 call）
+    - check        -> 过牌
+    - call         -> 跟注
+    - fold / f     -> 弃牌
+    - allin / ai   -> 全下
+    - r 500 / r500 / raise 500 / bet 500 / r pot -> 加注/下注到指定筹码
     """
     t = text.strip().lower()
     if not t:
         return None
-    if t in ("check", "c"):
+    if t == "c":
+        cur = table.current_player
+        if cur and cur.bet < table.current_bet:
+            return ("call", None)
+        return ("check", None)
+    if t == "check":
         return ("check", None)
     if t == "call":
         return ("call", None)
@@ -99,7 +105,8 @@ class TexasHoldemBot:
 
     def _cancel_timer(self, mapping: dict[int, asyncio.Task], group_id: int) -> None:
         task = mapping.pop(group_id, None)
-        if task and not task.done():
+        cur = asyncio.current_task()
+        if task and task is not cur and not task.done():
             task.cancel()
 
     # ==================== OneBot v11 通信封装 ====================
@@ -331,15 +338,16 @@ class TexasHoldemBot:
         else:
             main_winners = " & ".join(settlement.pot_results[0].winner_names) if settlement.pot_results else ""
             banner = f"Winner: {main_winners}"
-            lines.append("\n⏳ 5 秒后自动发下一手（也可发 `！下一手` 立刻开始，或 `！结束德扑` 散桌）")
+            lines.append(
+                "\n⏸️ 休整中：未参赛的新玩家可发 `！加入` 中途上桌，老玩家可发 `！退出` 离座（淘汰者本场不可复活）。\n"
+                "👉 准备好后发 `！下一手`（或 `！开始`）继续发牌；想收摊结算冠军发 `！结算`（或 `！结束德扑`）。"
+            )
 
         img = self.renderer.render_table(table, banner_text=banner)
         await self.send_group_msg(group_id, "\n".join(lines), image_bytes=img)
 
         if settlement.champion_id is not None:
             self.tables.pop(group_id, None)
-        else:
-            self._schedule_next_hand(group_id, table.hand_number)
 
     def _schedule_next_hand(self, group_id: int, finished_hand: int) -> None:
         self._cancel_timer(self.next_hand_timers, group_id)
@@ -520,8 +528,14 @@ class TexasHoldemBot:
 
             # 3. 桌内管理指令
             if cmd in ("加入", "join", "上桌"):
+                is_mid_join = (table.phase == GamePhase.SHOWDOWN)
+                was_new = (table.get_player(user_id) is None)
                 ok, msg = table.add_player(user_id, player_name)
                 if ok:
+                    if is_mid_join and was_new:
+                        p = table.get_player(user_id)
+                        if p:
+                            self.stats.record_game_start(group_id, [p])
                     await self.renderer.ensure_avatars([user_id])
                     if self._friend_ids and user_id not in self._friend_ids:
                         msg += "\n⚠️ 请先加机器人小号为好友（自动通过），否则可能收不到私聊底牌！"
@@ -533,26 +547,28 @@ class TexasHoldemBot:
 
             if cmd in ("退出", "leave", "离座"):
                 ok, msg = table.remove_player(user_id)
-                if ok and len(table.players) == 0:
+                if ok and len(table.active_indices()) == 0:
                     self.tables.pop(group_id, None)
                     msg += "\n牌桌已无人，自动解散。"
                 await self.send_group_msg(group_id, msg)
                 return
 
-            if cmd in ("开始", "start", "发牌"):
-                if table.phase != GamePhase.LOBBY:
-                    await self.send_group_msg(group_id, "牌局已经在进行中了！")
-                    return
-                if len(table.players) < 2:
-                    await self.send_group_msg(group_id, "至少需要 2 名玩家入座才能开始！请发 `！加入`。")
-                    return
-                self.stats.record_game_start(group_id, table.players)
-                await self._begin_hand_flow(group_id)
-                return
-
-            if cmd in ("下一手", "next"):
-                if table.phase == GamePhase.SHOWDOWN:
+            if cmd in ("开始", "start", "发牌", "下一手", "next"):
+                if table.phase == GamePhase.LOBBY:
+                    if len(table.active_indices()) < 2:
+                        await self.send_group_msg(group_id, "至少需要 2 名玩家入座才能开始！请发 `！加入`。")
+                        return
+                    self.stats.record_game_start(group_id, table.players)
                     await self._begin_hand_flow(group_id)
+                elif table.phase == GamePhase.SHOWDOWN:
+                    if len(table.active_indices()) < 2:
+                        await self.send_group_msg(group_id, "当前在座人数不足 2 人，请等待新玩家发 `！加入` 后再发 `！下一手`。")
+                        return
+                    await self._begin_hand_flow(group_id)
+                else:
+                    cur = table.current_player
+                    tip = f"当前第 {table.hand_number} 手正在进行中，轮到 {cur.name} 行动。" if cur else f"当前状态：{table.phase.value}"
+                    await self.send_group_msg(group_id, tip)
                 return
 
             if cmd in ("看牌", "cards", "hand"):
@@ -576,11 +592,51 @@ class TexasHoldemBot:
                 await self.send_group_msg(group_id, extra, image_bytes=img)
                 return
 
-            if cmd in ("结束德扑", "散桌", "stoppoker"):
+            if cmd in ("结算", "结束德扑", "散桌", "finish", "end", "stoppoker"):
+                # 若当前正有一手牌打到一半，提醒先打完本手再结算（避免半路结算丢失当前底池筹码）
+                if table.phase in (GamePhase.PREFLOP, GamePhase.FLOP, GamePhase.TURN, GamePhase.RIVER):
+                    await self.send_group_msg(
+                        group_id,
+                        f"⚠️ 第 {table.hand_number} 手牌正在进行中，请打完本手后再发 `！结算`（否则底池筹码未分配）。\n"
+                        "如需无冠军直接强制散桌，请发 `！强制散桌`。",
+                    )
+                    return
+
                 self._cancel_timer(self.turn_timers, group_id)
                 self._cancel_timer(self.next_hand_timers, group_id)
                 self.tables.pop(group_id, None)
-                await self.send_group_msg(group_id, f"🛑 {player_name} 已解散本桌德州扑克。")
+
+                # 未开打过（0 手）或仅剩 0 人：直接解散不计冠军
+                if table.hand_number == 0 or not table.players:
+                    await self.send_group_msg(group_id, f"🛑 {player_name} 已解散本桌德州扑克（未开局，不计冠军）。")
+                    return
+
+                ranked = sorted(table.players, key=lambda p: (-p.chips, p.seat))
+                top_chips = ranked[0].chips
+                if top_chips <= 0:
+                    await self.send_group_msg(group_id, f"🛑 {player_name} 已结束本桌德州扑克。")
+                    return
+
+                champions = [p for p in ranked if p.chips == top_chips]
+                self.stats.record_champions(group_id, champions)
+
+                champ_names = " & ".join(p.name for p in champions)
+                rank_lines = [f"🏁 {player_name} 宣布终局结算！（共进行 {table.hand_number} 手）", ""]
+                for i, p in enumerate(ranked, start=1):
+                    status = "👑 冠军" if p.chips == top_chips else ("💀 出局" if p.chips == 0 else "")
+                    rank_lines.append(f"{i}. {p.name} —— {p.chips:,} 筹码 {status}".strip())
+                rank_lines.append(f"\n👑 恭喜 {champ_names} 以 {top_chips:,} 筹码夺得本场冠军！（已记入 `！战绩`）")
+                rank_lines.append("发送 `！战绩` 查看群历史排行榜，或发 `！德扑` 再开新桌！")
+
+                img = self.renderer.render_table(table, banner_text=f"CHAMPION: {champ_names} ({top_chips:,})")
+                await self.send_group_msg(group_id, "\n".join(rank_lines), image_bytes=img)
+                return
+
+            if cmd in ("强制散桌", "forcestop"):
+                self._cancel_timer(self.turn_timers, group_id)
+                self._cancel_timer(self.next_hand_timers, group_id)
+                self.tables.pop(group_id, None)
+                await self.send_group_msg(group_id, f"🛑 {player_name} 已强制解散本桌德州扑克（本场不产生冠军）。")
                 return
 
             # 4. 牌局进行中的英文行动指令（仅响应当前轮到行动的玩家）
